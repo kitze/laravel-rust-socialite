@@ -19,6 +19,8 @@ pub use crate::service::{
     SocialResolution, SocialiteError,
 };
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub struct SocialiteServiceProvider;
 
 impl ServiceProvider for SocialiteServiceProvider {
@@ -28,7 +30,7 @@ impl ServiceProvider for SocialiteServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+            .add(migrations());
 
         let socialite_cfg = app.config().section::<SocialiteConfig>().clone();
         if socialite_cfg.register_extra_drivers {
