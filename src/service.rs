@@ -461,14 +461,9 @@ impl SocialAccountService {
         }
 
         match explicit {
-            Some(raw) => {
-                if raw.len() > MAX_ISSUER_BYTES || raw.bytes().any(|b| b.is_ascii_control()) {
-                    return Err(SocialiteError::InvalidInput(format!(
-                        "issuer must be at most {MAX_ISSUER_BYTES} non-control bytes"
-                    )));
-                }
-                Ok(raw.to_owned())
-            }
+            Some(_) => Err(SocialiteError::InvalidInput(
+                "issuer is only supported for the 'gitlab' provider".into(),
+            )),
             None => Ok(String::new()),
         }
     }

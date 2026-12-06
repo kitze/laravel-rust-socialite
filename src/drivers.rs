@@ -1,13 +1,17 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use laravel::auth::social::{Driver, Email, Error, Profile, Tokens};
 use laravel::config::Config;
-use laravel::http::client::Client;
+use laravel::http::client::{Client, PendingRequest};
 use serde_json::{Value, json};
 
 use crate::config::{DEFAULT_GITLAB_URL, SocialiteConfig};
 use crate::service::SocialiteError;
+
+/// Maximum OAuth profile response body size (1 MiB) before aborting stream buffering.
+const MAX_PROFILE_RESPONSE_BYTES: usize = 1024 * 1024;
 
 static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::new()
@@ -19,6 +23,40 @@ static CLIENT: LazyLock<Client> = LazyLock::new(|| {
                 .retry(laravel::http::client::reqwest::retry::never())
         })
 });
+
+async fn fetch_bounded_json(
+    pending: PendingRequest,
+    provider: &str,
+    label: &str,
+) -> Result<Value, Error> {
+    let streamed = pending.ensure_successful().stream().await.map_err(|error| {
+        tracing::warn!(provider, error = %error, "Failed to fetch {label}");
+        Error::Provider(format!("couldn't fetch {label}"))
+    })?;
+    let mut chunks = streamed.chunks();
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|error| {
+            tracing::warn!(provider, error = %error, "Failed reading {label} response body");
+            Error::Provider(format!("couldn't fetch {label}"))
+        })?;
+        if chunk.len() > MAX_PROFILE_RESPONSE_BYTES.saturating_sub(body.len()) {
+            tracing::warn!(
+                provider,
+                max_bytes = MAX_PROFILE_RESPONSE_BYTES,
+                "OAuth {label} response exceeded maximum allowed size"
+            );
+            return Err(Error::Provider(format!(
+                "couldn't fetch {label}: response too large"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|error| {
+        tracing::warn!(provider, error = %error, "Failed parsing {label} JSON");
+        Error::Provider(format!("couldn't fetch {label}"))
+    })
+}
 
 fn non_empty_str(value: &Value, field: &str) -> Option<String> {
     value
@@ -209,18 +247,15 @@ impl Driver for Discord {
     }
 
     async fn user(&self, tokens: &Tokens<'_>) -> Result<Profile, Error> {
-        let raw: Value = CLIENT
-            .get(Self::PROFILE_URL)
-            .token(tokens.access_token())
-            .accept_json()
-            .ensure_successful()
-            .send()
-            .await
-            .and_then(|response| response.json())
-            .map_err(|error| {
-                tracing::warn!(provider = Self::PROVIDER, error = %error, "Failed to fetch Discord profile");
-                Error::Provider("couldn't fetch Discord profile".to_owned())
-            })?;
+        let raw = fetch_bounded_json(
+            CLIENT
+                .get(Self::PROFILE_URL)
+                .token(tokens.access_token())
+                .accept_json(),
+            Self::PROVIDER,
+            "Discord profile",
+        )
+        .await?;
 
         parse_discord_profile(raw)
     }
@@ -293,18 +328,12 @@ impl Driver for GitLab {
 
     async fn user(&self, tokens: &Tokens<'_>) -> Result<Profile, Error> {
         let url = format!("{}/api/v4/user", self.base_url);
-        let raw: Value = CLIENT
-            .get(url)
-            .token(tokens.access_token())
-            .accept_json()
-            .ensure_successful()
-            .send()
-            .await
-            .and_then(|response| response.json())
-            .map_err(|error| {
-                tracing::warn!(provider = Self::PROVIDER, error = %error, "Failed to fetch GitLab profile");
-                Error::Provider("couldn't fetch GitLab profile".to_owned())
-            })?;
+        let raw = fetch_bounded_json(
+            CLIENT.get(url).token(tokens.access_token()).accept_json(),
+            Self::PROVIDER,
+            "GitLab profile",
+        )
+        .await?;
 
         parse_gitlab_profile(raw)
     }
@@ -335,19 +364,16 @@ impl Driver for Linear {
     }
 
     async fn user(&self, tokens: &Tokens<'_>) -> Result<Profile, Error> {
-        let raw: Value = CLIENT
-            .post("https://api.linear.app/graphql")
-            .token(tokens.access_token())
-            .accept_json()
-            .json(json!({ "query": Self::VIEWER_QUERY }))
-            .ensure_successful()
-            .send()
-            .await
-            .and_then(|response| response.json())
-            .map_err(|error| {
-                tracing::warn!(provider = Self::PROVIDER, error = %error, "Failed to fetch Linear viewer");
-                Error::Provider("couldn't fetch Linear viewer".to_owned())
-            })?;
+        let raw = fetch_bounded_json(
+            CLIENT
+                .post("https://api.linear.app/graphql")
+                .token(tokens.access_token())
+                .accept_json()
+                .json(json!({ "query": Self::VIEWER_QUERY })),
+            Self::PROVIDER,
+            "Linear viewer",
+        )
+        .await?;
 
         parse_linear_profile(raw)
     }
@@ -377,18 +403,15 @@ impl Driver for X {
     }
 
     async fn user(&self, tokens: &Tokens<'_>) -> Result<Profile, Error> {
-        let raw: Value = CLIENT
-            .get("https://api.x.com/2/users/me?user.fields=profile_image_url,username,name")
-            .token(tokens.access_token())
-            .accept_json()
-            .ensure_successful()
-            .send()
-            .await
-            .and_then(|response| response.json())
-            .map_err(|error| {
-                tracing::warn!(provider = Self::PROVIDER, error = %error, "Failed to fetch X profile");
-                Error::Provider("couldn't fetch X profile".to_owned())
-            })?;
+        let raw = fetch_bounded_json(
+            CLIENT
+                .get("https://api.x.com/2/users/me?user.fields=profile_image_url,username,name")
+                .token(tokens.access_token())
+                .accept_json(),
+            Self::PROVIDER,
+            "X profile",
+        )
+        .await?;
 
         parse_x_profile(raw)
     }

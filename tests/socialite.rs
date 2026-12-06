@@ -723,5 +723,13 @@ async fn registers_extra_drivers_and_works_with_social_fake(
     assert!(service.find_link("discord", "dc-42").await?.is_some());
     assert!(service.find_link("gitlab", "gl-99").await?.is_some());
 
+    // Non-GitLab providers reject explicit issuers so storage, find_link, and unlink always agree.
+    let bad_issuer = SocialProfile::new("discord", "dc-999").with_issuer("https://custom.idp");
+    let err = service
+        .link_account("user_1", &bad_issuer)
+        .await
+        .expect_err("explicit issuer for non-gitlab provider must be rejected");
+    assert!(matches!(err, SocialiteError::InvalidInput(_)));
+
     Ok(())
 }
