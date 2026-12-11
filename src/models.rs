@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Deref;
 
-use laravel::db::{AnyRow, Decode, Nullable, Value};
+use laravel::db::{Row, Decode, Nullable, Value};
 use laravel::model::model;
 use laravel::time::Timestamp;
 
@@ -77,7 +77,7 @@ impl<'a> From<&&'a EncryptedToken> for Value<'a> {
 }
 
 impl Decode for EncryptedToken {
-    fn decode(row: &AnyRow, index: usize) -> laravel::Result<Self> {
+    fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
         String::decode(row, index).map(Self)
     }
 }
