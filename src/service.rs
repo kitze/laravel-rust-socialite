@@ -7,12 +7,11 @@ use laravel::errors::Status;
 use laravel::model::create;
 use url::Url;
 
-use crate::config::SocialiteConfig;
+use crate::config::{MAX_ISSUER_BYTES, SocialiteConfig};
 use crate::models::{EncryptedToken, SocialAccount};
 
 const MAX_USER_ID_BYTES: usize = 128;
 const MAX_PROVIDER_BYTES: usize = 64;
-const MAX_ISSUER_BYTES: usize = 255;
 const MAX_PROVIDER_USER_ID_BYTES: usize = 255;
 const MAX_EMAIL_BYTES: usize = 254;
 const MAX_NAME_BYTES: usize = 255;
@@ -698,22 +697,131 @@ impl SocialAccountService {
         .ok_or(SocialiteError::NotFound)
     }
 
+    /// Token-only refresh of an existing social link row that preserves stored profile metadata
+    /// (`email`, `nickname`, `avatar_url`).
+    ///
+    /// Updates encrypted OAuth tokens and expiry according to `store_tokens`, preserving the
+    /// existing `refresh_token_encrypted` when `refresh_token` is `None` or empty via SQL
+    /// `COALESCE`. When `store_tokens` is disabled, scrubs previously stored tokens without
+    /// altering profile metadata.
+    pub async fn refresh_tokens(
+        &self,
+        account_id: i64,
+        user_id: &str,
+        access_token: Option<&str>,
+        refresh_token: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> Result<SocialAccount, SocialiteError> {
+        let user_id = validate_user_id(user_id)?;
+        let now = laravel::now().timestamp();
+
+        let affected = if self.config.store_tokens {
+            let new_access = match access_token.filter(|token| !token.is_empty()) {
+                Some(token) => Some(EncryptedToken::new(
+                    laravel::crypt::encrypt_string(token).map_err(|err| {
+                        tracing::error!(account_id, error = %err, "Failed to encrypt social access token");
+                        SocialiteError::Encryption(err.to_string())
+                    })?,
+                )),
+                None => None,
+            };
+            let new_refresh = match refresh_token.filter(|token| !token.is_empty()) {
+                Some(token) => Some(EncryptedToken::new(
+                    laravel::crypt::encrypt_string(token).map_err(|err| {
+                        tracing::error!(account_id, error = %err, "Failed to encrypt social refresh token");
+                        SocialiteError::Encryption(err.to_string())
+                    })?,
+                )),
+                None => None,
+            };
+
+            let refresh_ref = new_refresh.as_deref();
+            if let Some(access_ref) = new_access.as_deref() {
+                db::query!(
+                    "UPDATE social_accounts
+                     SET access_token_encrypted = {access_ref},
+                         refresh_token_encrypted = COALESCE({refresh_ref}, refresh_token_encrypted),
+                         expires_at = {expires_at},
+                         updated_at = {now}
+                     WHERE id = {account_id}
+                       AND user_id = {user_id}"
+                )
+                .update()
+                .await
+                .map_err(SocialiteError::database)?
+            } else {
+                db::query!(
+                    "UPDATE social_accounts
+                     SET refresh_token_encrypted = COALESCE({refresh_ref}, refresh_token_encrypted),
+                         updated_at = {now}
+                     WHERE id = {account_id}
+                       AND user_id = {user_id}"
+                )
+                .update()
+                .await
+                .map_err(SocialiteError::database)?
+            }
+        } else {
+            let null_text: Option<String> = None;
+            let null_i64: Option<i64> = None;
+            db::query!(
+                "UPDATE social_accounts
+                 SET access_token_encrypted = {null_text},
+                     refresh_token_encrypted = {null_text},
+                     expires_at = {null_i64},
+                     updated_at = {now}
+                 WHERE id = {account_id}
+                   AND user_id = {user_id}"
+            )
+            .update()
+            .await
+            .map_err(SocialiteError::database)?
+        };
+
+        if affected == 0 {
+            return Err(SocialiteError::NotFound);
+        }
+
+        SocialAccount::first_where(
+            SocialAccount::id.eq(account_id) & SocialAccount::user_id.eq(user_id),
+        )
+        .await
+        .map_err(SocialiteError::database)?
+        .ok_or(SocialiteError::NotFound)
+    }
+
     async fn insert_new_link(
         &self,
         user_id: &str,
         validated: &ValidatedProfile,
     ) -> Result<SocialAccount, SocialiteError> {
-        let created = create!(SocialAccount {
-            user_id: user_id.to_owned(),
-            provider: validated.provider.clone(),
-            issuer: validated.issuer.clone(),
-            provider_user_id: validated.provider_user_id.clone(),
-            email: validated.email.clone(),
-            nickname: validated.nickname.clone(),
-            avatar_url: validated.avatar_url.clone(),
-            access_token_encrypted: validated.access_token_encrypted.clone(),
-            refresh_token_encrypted: validated.refresh_token_encrypted.clone(),
-            expires_at: validated.expires_at,
+        let user_id_owned = user_id.to_owned();
+        let provider = validated.provider.clone();
+        let issuer = validated.issuer.clone();
+        let provider_user_id = validated.provider_user_id.clone();
+        let email = validated.email.clone();
+        let nickname = validated.nickname.clone();
+        let avatar_url = validated.avatar_url.clone();
+        let access_token_encrypted = validated.access_token_encrypted.clone();
+        let refresh_token_encrypted = validated.refresh_token_encrypted.clone();
+        let expires_at = validated.expires_at;
+
+        // Wrap INSERT in a nested transaction/savepoint so a unique violation on PostgreSQL does
+        // not abort an enclosing registration transaction before conflict reconciliation runs.
+        let created = db::transaction(async move |_tx| {
+            create!(SocialAccount {
+                user_id: user_id_owned,
+                provider,
+                issuer,
+                provider_user_id,
+                email,
+                nickname,
+                avatar_url,
+                access_token_encrypted,
+                refresh_token_encrypted,
+                expires_at,
+            })
+            .await
         })
         .await;
 
@@ -728,28 +836,55 @@ impl SocialAccountService {
                 Ok(account)
             }
             Err(err) => {
-                // Distinguish expected unique-constraint races from operational DB failures.
-                if let Some(existing) = self
+                // Only reconcile genuine unique-constraint violations; surface all other database
+                // failures directly without issuing extra queries or masking the original error.
+                if !db::is_unique_violation(&err) {
+                    return Err(SocialiteError::database(err));
+                }
+
+                match self
                     .find_link_with_issuer(
                         &validated.provider,
                         &validated.issuer,
                         &validated.provider_user_id,
                     )
-                    .await?
+                    .await
                 {
-                    if existing.user_id != user_id {
-                        return Err(SocialiteError::AlreadyLinkedToAnotherUser);
+                    Ok(Some(existing)) => {
+                        if existing.user_id != user_id {
+                            return Err(SocialiteError::AlreadyLinkedToAnotherUser);
+                        }
+                        return self
+                            .refresh_existing_link_validated(existing.id, user_id, validated)
+                            .await;
                     }
-                    return self
-                        .refresh_existing_link_validated(existing.id, user_id, validated)
-                        .await;
+                    Ok(None) => {}
+                    Err(reconcile_err) => {
+                        tracing::error!(
+                            original_error = %err,
+                            reconciliation_error = %reconcile_err,
+                            "Unique-violation reconciliation lookup failed"
+                        );
+                        return Err(SocialiteError::database(err));
+                    }
                 }
-                if self
+
+                match self
                     .user_has_provider_link(user_id, &validated.provider, &validated.issuer)
-                    .await?
+                    .await
                 {
-                    return Err(SocialiteError::ProviderAlreadyLinked);
+                    Ok(true) => return Err(SocialiteError::ProviderAlreadyLinked),
+                    Ok(false) => {}
+                    Err(reconcile_err) => {
+                        tracing::error!(
+                            original_error = %err,
+                            reconciliation_error = %reconcile_err,
+                            "Unique-violation provider-link check failed"
+                        );
+                        return Err(SocialiteError::database(err));
+                    }
                 }
+
                 Err(SocialiteError::database(err))
             }
         }
@@ -834,10 +969,28 @@ impl SocialAccountService {
         G: FnOnce(SocialRegistrationProfile) -> FutG,
         FutG: Future<Output = laravel::Result<String>>,
     {
-        // Validate profile and encrypt tokens (if enabled) BEFORE any DB or host callback side effects.
+        self.resolve_login_in_transaction(profile, find_user_by_email, async move |_tx, reg| {
+            create_user(reg).await
+        })
+        .await
+    }
+
+    /// Transaction-explicit variant of [`Self::resolve_login`] that passes `&mut db::Transaction<'_>`
+    /// directly to `create_user` so host registration writes and social-account insertion commit
+    /// or roll back atomically on the same transaction handle.
+    pub async fn resolve_login_in_transaction<F, G, FutF>(
+        &self,
+        profile: &SocialProfile,
+        find_user_by_email: F,
+        create_user: G,
+    ) -> Result<SocialResolution, SocialiteError>
+    where
+        F: FnOnce(String) -> FutF,
+        FutF: Future<Output = laravel::Result<Option<ExistingEmailUser>>>,
+        G: AsyncFnOnce(&mut db::Transaction<'_>, SocialRegistrationProfile) -> laravel::Result<String>,
+    {
         let validated = self.validate_profile(profile)?;
 
-        // 1. Existing link wins immediately via update-only refresh (cannot resurrect unlinked row).
         if let Some(existing) = self
             .find_link_with_issuer(
                 &validated.provider,
@@ -855,7 +1008,6 @@ impl SocialAccountService {
             });
         }
 
-        // 2 & 3. Check for an existing local account matching the normalized email.
         if let Some(normalized_email) = validated.email.clone()
             && let Some(existing_user) = find_user_by_email(normalized_email)
                 .await
@@ -885,32 +1037,71 @@ impl SocialAccountService {
                 });
             }
 
-            tracing::debug!(
-                provider = %validated.provider,
-                remote_email_verified = validated.email_verified,
-                local_email_verified = existing_user.email_verified,
-                already_has_provider,
-                "Blocked email auto-linking; manual link required"
-            );
             return Err(SocialiteError::EmailAccountRequiresManualLink);
         }
 
-        // 4. Enforce registration toggle before creating a new user.
         if !self.config.allow_registration {
             return Err(SocialiteError::RegistrationDisabled);
         }
 
-        // 5. Create new user from clean, token-free registration DTO and claim the link.
         let reg_profile = validated.to_registration_profile();
-        let raw_user_id = create_user(reg_profile)
-            .await
-            .map_err(SocialiteError::callback)?;
-        let new_user_id = validate_user_id(&raw_user_id)?;
-        let account = self.insert_new_link(&new_user_id, &validated).await?;
-        Ok(SocialResolution::Created {
-            user_id: account.user_id.clone(),
-            account,
-        })
+        let mut tx = db::begin().await.map_err(SocialiteError::database)?;
+        let mut inner_err: Option<SocialiteError> = None;
+        let scope_result = tx
+            .scope(async |tx| {
+                let raw_user_id = match create_user(tx, reg_profile).await {
+                    Ok(id) => id,
+                    Err(err) => {
+                        inner_err = Some(SocialiteError::callback(err));
+                        return Ok(None);
+                    }
+                };
+                let new_user_id = match validate_user_id(&raw_user_id) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        inner_err = Some(err);
+                        return Ok(None);
+                    }
+                };
+                match self.insert_new_link(&new_user_id, &validated).await {
+                    Ok(account) => Ok(Some(account)),
+                    Err(err) => {
+                        inner_err = Some(err);
+                        Ok(None)
+                    }
+                }
+            })
+            .await;
+
+        match scope_result {
+            Ok(Some(account)) => {
+                tx.commit().await.map_err(SocialiteError::database)?;
+                Ok(SocialResolution::Created {
+                    user_id: account.user_id.clone(),
+                    account,
+                })
+            }
+            Ok(None) => {
+                if let Err(rb_err) = tx.rollback().await {
+                    tracing::error!(
+                        error = %rb_err,
+                        "Failed to roll back social registration transaction"
+                    );
+                }
+                Err(inner_err.unwrap_or_else(|| {
+                    SocialiteError::Callback("Social registration transaction failed.".into())
+                }))
+            }
+            Err(err) => {
+                if let Err(rb_err) = tx.rollback().await {
+                    tracing::error!(
+                        error = %rb_err,
+                        "Failed to roll back social registration transaction"
+                    );
+                }
+                Err(SocialiteError::database(err))
+            }
+        }
     }
 
     /// Unlinks `provider` (for the configured issuer) from `user_id`.

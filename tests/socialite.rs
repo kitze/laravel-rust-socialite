@@ -733,3 +733,282 @@ async fn registers_extra_drivers_and_works_with_social_fake(
 
     Ok(())
 }
+
+#[tokio::test]
+async fn gitlab_issuer_length_limit_enforced_in_config_and_boot() {
+    // Prefix "https://a.example/" is 18 bytes; 255 - 18 = 237 path bytes -> exact 255-byte URL.
+    let prefix = "https://a.example/";
+    let exact_255 = format!("{prefix}{}", "x".repeat(255 - prefix.len()));
+    assert_eq!(exact_255.len(), 255);
+    let too_long_256 = format!("{prefix}{}", "x".repeat(256 - prefix.len()));
+    assert_eq!(too_long_256.len(), 256);
+
+    let mut ok_cfg = SocialiteConfig::default();
+    ok_cfg.gitlab_url = exact_255.clone();
+    assert!(ok_cfg.validate().is_ok());
+    assert!(SocialAccountService::try_new(ok_cfg).is_ok());
+
+    let mut bad_cfg = SocialiteConfig::default();
+    bad_cfg.gitlab_url = too_long_256.clone();
+    assert!(matches!(
+        bad_cfg.validate(),
+        Err(SocialiteError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        SocialAccountService::try_new(bad_cfg),
+        Err(SocialiteError::InvalidConfig(_))
+    ));
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SOCIALITE_GITLAB_URL", too_long_256.as_str()),
+        ])
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+        })
+        .with_providers(|providers| {
+            providers.add(SocialiteServiceProvider);
+        })
+        .create();
+
+    let err = app
+        .boot()
+        .await
+        .expect_err("256-byte GitLab issuer URL must fail application boot");
+    assert!(
+        err.to_string().contains("Invalid socialite configuration"),
+        "unexpected boot error: {err}"
+    );
+}
+
+#[test]
+fn ipv6_gitlab_provider_keys_round_trip_and_reject_malformed_brackets() {
+    // IPv6 with explicit port round-trips cleanly.
+    let mut cfg = SocialiteConfig::default();
+    cfg.gitlab_url = "https://[::1]:8443".into();
+    let key = cfg.gitlab_provider_key().expect("valid ipv6 gitlab key");
+    assert_eq!(key, "gitlab:[::1]:8443");
+    cfg.trusted_email_linking_providers = key.clone();
+    assert!(cfg.validate().is_ok());
+    assert_eq!(cfg.trusted_email_linking_provider_list(), vec![key.clone()]);
+    assert!(cfg.is_trusted_for_email_linking(&key));
+
+    // Expanded IPv6 canonicalizes to the same representation.
+    cfg.trusted_email_linking_providers = "gitlab:[0:0:0:0:0:0:0:1]:8443".into();
+    assert!(cfg.validate().is_ok());
+    assert_eq!(
+        cfg.trusted_email_linking_provider_list(),
+        vec!["gitlab:[::1]:8443".to_owned()]
+    );
+    assert!(cfg.is_trusted_for_email_linking("gitlab:[::1]:8443"));
+
+    // IPv6 without explicit port round-trips cleanly.
+    let mut no_port = SocialiteConfig::default();
+    no_port.gitlab_url = "https://[2001:db8::1]".into();
+    let no_port_key = no_port.gitlab_provider_key().expect("valid ipv6 key");
+    assert_eq!(no_port_key, "gitlab:[2001:db8::1]");
+    no_port.trusted_email_linking_providers = no_port_key.clone();
+    assert!(no_port.validate().is_ok());
+    assert!(no_port.is_trusted_for_email_linking(&no_port_key));
+
+    // Malformed bracketed values are rejected.
+    for bad in [
+        "gitlab:[not-an-ip]",
+        "gitlab:[::1]:99999",
+        "gitlab:[::1]extra",
+        "gitlab:[::1]:abc",
+        "gitlab:[::1]:",
+        "google:[::1]",
+        "gitlab:[::1",
+    ] {
+        let mut bad_cfg = SocialiteConfig::default();
+        bad_cfg.trusted_email_linking_providers = bad.into();
+        assert!(
+            bad_cfg.validate().is_err(),
+            "expected invalid trusted provider token to fail validation: {bad}"
+        );
+    }
+}
+
+#[laravel::test(app = create_trusted_google_github)]
+async fn resolve_login_rolls_back_created_user_on_invalid_id_or_link_failure(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<SocialAccountService>().await;
+
+    laravel::db::query!(
+        "CREATE TABLE test_users (id TEXT PRIMARY KEY, email TEXT UNIQUE)"
+    )
+    .statement()
+    .await?;
+
+    // 1. Callback inserts a local user but returns an invalid (blank) user_id -> rollback!
+    let p1 = SocialProfile::new("google", "g-atomic-bad-id")
+        .with_email("atomic1@example.com", true);
+    let err = service
+        .resolve_login(
+            &p1,
+            |_email| async move { Ok(None) },
+            |_reg| async move {
+                laravel::db::query!(
+                    "INSERT INTO test_users (id, email) VALUES ('usr_orphan_1', 'atomic1@example.com')"
+                )
+                .insert()
+                .await?;
+                Ok("   ".to_owned())
+            },
+        )
+        .await
+        .expect_err("blank user_id must fail and roll back user creation");
+    assert!(matches!(err, SocialiteError::InvalidInput(_)));
+
+    let count: i64 = laravel::db::query!("SELECT COUNT(*) FROM test_users")
+        .scalar()
+        .await?
+        .unwrap_or(-1);
+    assert_eq!(count, 0, "failed ID validation must not leave an orphan user");
+
+    // 2. Callback inserts a local user via explicit `&mut Transaction<'_>`, then social link
+    // insertion fails because `usr_existing_owner` already has a google link -> rollback!
+    service
+        .link_account("usr_existing_owner", &SocialProfile::new("google", "g-first"))
+        .await?;
+
+    let p2 = SocialProfile::new("google", "g-second")
+        .with_email("atomic2@example.com", true);
+    let err = service
+        .resolve_login_in_transaction(
+            &p2,
+            |_email| async move { Ok(None) },
+            async move |tx, _reg| {
+                laravel::db::query!(
+                    tx,
+                    "INSERT INTO test_users (id, email) VALUES ('usr_existing_owner', 'atomic2@example.com')"
+                )
+                .insert()
+                .await?;
+                Ok("usr_existing_owner".to_owned())
+            },
+        )
+        .await
+        .expect_err("link insertion conflict must roll back user creation");
+    assert!(matches!(err, SocialiteError::ProviderAlreadyLinked));
+
+    let count_after: i64 = laravel::db::query!("SELECT COUNT(*) FROM test_users")
+        .scalar()
+        .await?
+        .unwrap_or(-1);
+    assert_eq!(
+        count_after, 0,
+        "failed social_account insertion must roll back local user insert"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create_trusted_google_github)]
+async fn non_unique_insert_failure_skips_reconciliation_and_preserves_original_error(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<SocialAccountService>().await;
+
+    // Install a trigger that raises a non-unique error on INSERT into social_accounts.
+    laravel::db::query!(
+        "CREATE TRIGGER fail_insert_non_unique
+         BEFORE INSERT ON social_accounts
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated_non_unique_db_failure');
+         END"
+    )
+    .statement()
+    .await?;
+
+    let profile = SocialProfile::new("google", "g-non-unique");
+    let err = service
+        .link_account("usr_1", &profile)
+        .await
+        .expect_err("non-unique trigger failure must surface as Database error");
+    match err {
+        SocialiteError::Database(db_err) => {
+            assert!(
+                db_err
+                    .to_string()
+                    .contains("simulated_non_unique_db_failure"),
+                "expected original DB error to be preserved, got: {db_err}"
+            );
+        }
+        other => panic!("expected SocialiteError::Database, got: {other:?}"),
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = create_with_tokens)]
+async fn refresh_tokens_preserves_metadata_while_full_refresh_can_clear_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<SocialAccountService>().await;
+
+    let initial = SocialProfile::new("google", "g-meta-keep")
+        .with_email("keep@example.com", true)
+        .with_nickname("keeper")
+        .with_avatar_url("https://cdn.example.com/keep.png")
+        .with_tokens(
+            Some("access-v1".into()),
+            Some("refresh-v1".into()),
+            Some(1_700_000_100),
+        );
+    let created = service.link_account("user_meta", &initial).await?;
+
+    // Token-only refresh updates access token and expiry while preserving metadata & refresh token.
+    let refreshed = service
+        .refresh_tokens(
+            created.id,
+            "user_meta",
+            Some("access-v2"),
+            None,
+            Some(1_700_000_999),
+        )
+        .await?;
+    assert_eq!(refreshed.email.as_deref(), Some("keep@example.com"));
+    assert_eq!(refreshed.nickname.as_deref(), Some("keeper"));
+    assert_eq!(
+        refreshed.avatar_url.as_deref(),
+        Some("https://cdn.example.com/keep.png")
+    );
+    assert_eq!(
+        refreshed.decrypt_access_token()?.as_deref(),
+        Some("access-v2")
+    );
+    assert_eq!(
+        refreshed.decrypt_refresh_token()?.as_deref(),
+        Some("refresh-v1")
+    );
+    assert_eq!(refreshed.expires_at, Some(1_700_000_999));
+
+    // Explicit full-profile replacement can still intentionally clear metadata.
+    let cleared_profile = SocialProfile::new("google", "g-meta-keep").with_tokens(
+        Some("access-v3".into()),
+        None,
+        Some(1_700_001_500),
+    );
+    let cleared = service
+        .refresh_existing_link(created.id, "user_meta", &cleared_profile)
+        .await?;
+    assert!(cleared.email.is_none());
+    assert!(cleared.nickname.is_none());
+    assert!(cleared.avatar_url.is_none());
+    assert_eq!(
+        cleared.decrypt_access_token()?.as_deref(),
+        Some("access-v3")
+    );
+    assert_eq!(
+        cleared.decrypt_refresh_token()?.as_deref(),
+        Some("refresh-v1")
+    );
+
+    Ok(())
+}

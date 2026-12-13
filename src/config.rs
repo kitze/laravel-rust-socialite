@@ -1,9 +1,12 @@
+use std::net::Ipv6Addr;
+
 use laravel::config::Section;
 use url::{Host, Url};
 
 use crate::service::SocialiteError;
 
 pub const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";
+pub const MAX_ISSUER_BYTES: usize = 255;
 
 const DISABLE_SENTINELS: &[&str] = &["none", "off", "false", "disabled"];
 
@@ -53,12 +56,34 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-fn is_valid_trusted_provider_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 255
-        && token.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b':' | b'.')
-        })
+fn parse_trusted_provider_token(token: &str) -> Option<String> {
+    if token.is_empty() || token.len() > MAX_ISSUER_BYTES {
+        return None;
+    }
+
+    if let Some(rest) = token.strip_prefix("gitlab:[") {
+        let (ip_str, after) = rest.split_once(']')?;
+        let ip: Ipv6Addr = ip_str.parse().ok()?;
+        let canonical = if after.is_empty() {
+            format!("gitlab:[{ip}]")
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            format!("gitlab:[{ip}]:{port}")
+        };
+        return (canonical.len() <= MAX_ISSUER_BYTES).then_some(canonical);
+    }
+
+    if token.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b':' | b'.')
+    }) {
+        Some(token.to_owned())
+    } else {
+        None
+    }
 }
 
 impl SocialiteConfig {
@@ -87,7 +112,7 @@ impl SocialiteConfig {
         }
 
         for token in tokens {
-            if !is_valid_trusted_provider_token(token) {
+            if parse_trusted_provider_token(token).is_none() {
                 return Err(SocialiteError::InvalidConfig(format!(
                     "Invalid trusted email-linking provider entry: '{token}'."
                 )));
@@ -118,8 +143,10 @@ impl SocialiteConfig {
 
         let mut providers = Vec::new();
         for item in tokens {
-            if is_valid_trusted_provider_token(item) && !providers.iter().any(|p| p == item) {
-                providers.push(item.to_owned());
+            if let Some(canonical) = parse_trusted_provider_token(item)
+                && !providers.iter().any(|p| p == &canonical)
+            {
+                providers.push(canonical);
             }
         }
         providers
@@ -129,10 +156,11 @@ impl SocialiteConfig {
     /// contains `provider_key` (case-insensitive). Always fails closed on empty configuration or
     /// input.
     pub fn is_trusted_for_email_linking(&self, provider_key: &str) -> bool {
-        let normalized = provider_key.trim().to_ascii_lowercase();
-        if normalized.is_empty() {
+        let Some(normalized) =
+            parse_trusted_provider_token(&provider_key.trim().to_ascii_lowercase())
+        else {
             return false;
-        }
+        };
         self.trusted_email_linking_provider_list()
             .iter()
             .any(|trusted| trusted == &normalized)
@@ -141,9 +169,17 @@ impl SocialiteConfig {
     /// Validates and normalizes `gitlab_url` according to `allow_insecure_gitlab_url`.
     ///
     /// Requires `https://` unless `allow_insecure_gitlab_url == true` AND the host is loopback.
-    /// Never silently falls back to `https://gitlab.com`.
+    /// Enforces [`MAX_ISSUER_BYTES`] on the normalized URL and never silently falls back to
+    /// `https://gitlab.com`.
     pub fn validated_gitlab_url(&self) -> Result<String, String> {
-        Self::validate_base_url_with_policy(&self.gitlab_url, self.allow_insecure_gitlab_url)
+        let normalized =
+            Self::validate_base_url_with_policy(&self.gitlab_url, self.allow_insecure_gitlab_url)?;
+        if normalized.len() > MAX_ISSUER_BYTES {
+            return Err(format!(
+                "GitLab issuer URL exceeds {MAX_ISSUER_BYTES} bytes."
+            ));
+        }
+        Ok(normalized)
     }
 
     /// Returns the canonical provider key for the configured GitLab instance:
